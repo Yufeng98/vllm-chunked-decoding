@@ -1,1 +1,7 @@
 .claude/
+.humanize/
+vllm/
+tests/.golden_outputs.json
+__pycache__/
+*.pyc
+/tmp/vllm_*.log
