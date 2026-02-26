@@ -212,6 +212,37 @@ def run_disagg_no_migration(
     return decode_result["text"]
 
 
+def migrate_from_decode(decode_url: str, request_id: str) -> dict[str, Any]:
+    """Trigger migration export on a decode instance via /v1/migrate API.
+
+    This calls the vLLM /v1/migrate endpoint which:
+    1. Pauses the running request
+    2. Exports KV blocks via the connector (keeps them alive for RDMA read)
+    3. Returns kv_transfer_params + migration state (generated tokens, etc.)
+
+    Returns:
+        dict with kv_transfer_params, generated_token_ids, prompt_token_ids,
+        num_computed_tokens, sampling_params
+    """
+    url = f"{decode_url}/v1/migrate"
+    data = {"request_id": request_id}
+    headers = {"Content-Type": "application/json"}
+
+    response = requests.post(url, json=data, headers=headers, timeout=30)
+    response.raise_for_status()
+    result = response.json()
+
+    logger.info(
+        "Migration export complete for %s: %d computed tokens, "
+        "%d generated tokens, kv_transfer_params keys: %s",
+        request_id,
+        result.get("num_computed_tokens", 0),
+        len(result.get("generated_token_ids", [])),
+        list(result.keys()),
+    )
+    return result
+
+
 def run_disagg_with_migration(
     prefill_url: str,
     decode1_url: str,
@@ -223,24 +254,14 @@ def run_disagg_with_migration(
     temperature: float = 0.0,
     seed: int = 42,
 ) -> str:
-    """Run disaggregated prefill->decode1->decode2 with migration.
+    """Run disaggregated prefill->decode1->decode2 with actual KV migration.
 
-    NOTE: This is the target flow. The actual mid-decode migration requires
-    vLLM modifications to support pausing a request, exporting KV, and
-    resuming on another instance. This function currently implements the
-    flow at the API level using separate requests.
-
-    Full migration flow (to be implemented in vLLM):
-      1. Prefill -> Decode1: standard disagg prefill
-      2. Decode1 generates migrate_after tokens
-      3. Pause Decode1, export KV via connector
-      4. Resume on Decode2 with imported KV
-      5. Decode2 generates remaining tokens
-
-    Current approximation (API-level):
-      1. Prefill with max_tokens=1
-      2. Decode1 with max_tokens=migrate_after
-      3. Decode2 with prompt+generated_tokens, max_tokens=remaining
+    Migration flow:
+      1. Prefill on prefill instance -> get kv_transfer_params
+      2. Decode1 generates migrate_after tokens using KV from prefill
+      3. Call /v1/migrate on Decode1 to export KV + get migration state
+      4. Send resume request to Decode2 with Decode1's kv_transfer_params
+      5. Decode2 RDMA-loads KV from Decode1 and continues generating
     """
     # Step 1: Prefill
     logger.info("=== Step 1: Prefill on %s ===", prefill_url)
@@ -248,43 +269,62 @@ def run_disagg_with_migration(
     kv_params = prefill_result["kv_transfer_params"]
 
     # Step 2: Decode1 (generate migrate_after tokens)
-    logger.info("=== Step 2: Decode1 on %s (first %d tokens) ===", decode1_url, migrate_after)
+    logger.info(
+        "=== Step 2: Decode1 on %s (first %d tokens) ===",
+        decode1_url, migrate_after)
     decode1_result = decode_with_kv(
         decode1_url, model, prompt, migrate_after, kv_params, temperature, seed
     )
     first_part = decode1_result["text"]
     logger.info("Decode1 generated: %s", first_part)
 
-    # Step 3: Migration - resume on Decode2
-    # TODO: Once vLLM supports mid-decode KV export, this will use the
-    # connector to transfer KV from Decode1 to Decode2 and resume.
-    # For now, we approximate by sending the full context to Decode2.
     remaining_tokens = max_tokens - migrate_after
     if remaining_tokens <= 0:
         return first_part
 
-    logger.info(
-        "=== Step 3: Migration to Decode2 on %s (%d remaining tokens) ===",
-        decode2_url,
-        remaining_tokens,
-    )
+    # Step 3: Trigger migration export on Decode1
+    # This uses the /v1/migrate API to pause the request, export KV blocks,
+    # and get kv_transfer_params for the downstream instance.
+    logger.info("=== Step 3: Migrate from Decode1 ===")
+    request_id = decode1_result.get("full_response", {}).get(
+        "id", "unknown")
 
-    # Build the extended prompt (original + generated tokens from Decode1)
+    try:
+        migration_result = migrate_from_decode(decode1_url, request_id)
+        migration_kv_params = {
+            k: v for k, v in migration_result.items()
+            if k in (
+                "do_remote_prefill", "do_remote_decode",
+                "remote_block_ids", "remote_engine_id",
+                "remote_request_id", "remote_host", "remote_port",
+                "tp_size",
+            )
+        }
+        has_kv_transfer = bool(migration_kv_params.get("remote_block_ids"))
+    except Exception as e:
+        logger.warning(
+            "Migration export failed (%s), falling back to re-prefill", e)
+        migration_kv_params = {}
+        has_kv_transfer = False
+
+    # Step 4: Resume on Decode2
+    logger.info(
+        "=== Step 4: Resume on Decode2 %s (%d remaining tokens, "
+        "kv_transfer=%s) ===",
+        decode2_url, remaining_tokens, has_kv_transfer)
+
+    # Build extended prompt: original prompt + tokens generated by Decode1.
+    # This is the full context that Decode2 needs as its "prompt".
+    # The KV from Decode1 covers all these tokens, so Decode2 loads
+    # via RDMA instead of recomputing.
     extended_prompt = prompt + first_part
 
-    # For the migration case, Decode2 needs to receive the KV for the
-    # full context (prompt + first_part). In the real implementation,
-    # this KV would be transferred from Decode1. For now, Decode2
-    # will recompute (no KV transfer for the approximation).
-    #
-    # TODO: Replace this with actual KV transfer from Decode1 to Decode2
-    # once the TpReshardNixlConnector or same-TP migration is implemented.
     decode2_result = decode_with_kv(
         decode2_url,
         model,
         extended_prompt,
         remaining_tokens,
-        kv_params={},  # No KV transfer yet - Decode2 recomputes
+        kv_params=migration_kv_params,
         temperature=temperature,
         seed=seed,
     )
@@ -365,13 +405,13 @@ def main():
                     print(f"  {keys[j]}: {results[keys[j]][:100]}")
 
         if all_match:
-            print("\nAll outputs match!")
+            print("\nAll outputs match! (bitwise token equivalence)")
         else:
             print("\nWARNING: Output mismatch detected!")
             print(
-                "Note: migration output may differ because Decode2 "
-                "recomputes KV instead of receiving it from Decode1. "
-                "True KV migration requires vLLM modifications."
+                "This may indicate a bug in the migration flow. "
+                "With greedy decoding (temperature=0), all modes "
+                "should produce identical output."
             )
 
 

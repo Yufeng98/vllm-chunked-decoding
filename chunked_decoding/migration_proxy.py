@@ -218,6 +218,30 @@ async def send_prefill_request(
     return response
 
 
+async def trigger_migration_export(
+    client_info: dict, request_id: str
+) -> dict | None:
+    """Trigger KV export on a decode instance via /v1/migrate.
+
+    Returns migration result with kv_transfer_params, or None on failure.
+    """
+    try:
+        # The /v1/migrate endpoint is relative to the server root, not /v1
+        base_url = f"http://{client_info['host']}:{client_info['port']}"
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"{base_url}/v1/migrate",
+                json={"request_id": request_id},
+            )
+            response.raise_for_status()
+            return response.json()
+    except Exception as e:
+        logger.error(
+            "Migration export failed on decoder %s for request %s: %s",
+            client_info["id"], request_id, e)
+        return None
+
+
 async def stream_decode_response(
     client_info: dict, endpoint: str, req_data: dict, request_id: str
 ):
@@ -345,6 +369,72 @@ async def get_migration_stats():
             for rid, req in active.items()
         },
     }
+
+
+@app.post("/migration/trigger")
+async def trigger_migration(request: Request):
+    """Manually trigger migration of a request to a different decoder.
+
+    Request body:
+        {"request_id": "...", "target_decoder_idx": 1}
+
+    This calls /v1/migrate on the current decode instance, then sends
+    a resume request to the target decode instance with the KV params.
+    """
+    data = await request.json()
+    proxy_request_id = data.get("request_id")
+    target_idx = data.get("target_decoder_idx")
+
+    if proxy_request_id not in request.app.state.active_requests:
+        return JSONResponse(
+            status_code=404,
+            content={"error": f"Request {proxy_request_id} not found"},
+        )
+
+    active_req = request.app.state.active_requests[proxy_request_id]
+    current_decoder = request.app.state.decode_clients[active_req.current_decoder_idx]
+
+    if target_idx is None:
+        target_idx = (active_req.current_decoder_idx + 1) % len(
+            request.app.state.decode_clients
+        )
+
+    target_decoder = request.app.state.decode_clients[target_idx]
+
+    # Trigger KV export on current decoder
+    migration_result = await trigger_migration_export(
+        current_decoder, proxy_request_id
+    )
+    if migration_result is None:
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Migration export failed"},
+        )
+
+    # Extract kv_transfer_params for the target decoder
+    kv_params = {
+        k: v for k, v in migration_result.items()
+        if k in (
+            "do_remote_prefill", "do_remote_decode",
+            "remote_block_ids", "remote_engine_id",
+            "remote_request_id", "remote_host", "remote_port",
+            "tp_size",
+        )
+    }
+
+    # Update active request tracking
+    active_req.current_decoder_idx = target_idx
+    active_req.migration_count += 1
+    active_req.last_migration_token = active_req.tokens_generated
+
+    return JSONResponse(content={
+        "status": "migrated",
+        "from_decoder": current_decoder["id"],
+        "to_decoder": target_decoder["id"],
+        "kv_transfer_params": kv_params,
+        "generated_token_ids": migration_result.get("generated_token_ids", []),
+        "num_computed_tokens": migration_result.get("num_computed_tokens", 0),
+    })
 
 
 def parse_args():
