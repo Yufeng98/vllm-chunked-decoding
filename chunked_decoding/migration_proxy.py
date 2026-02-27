@@ -44,6 +44,43 @@ from chunked_decoding.migration_state import (
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
+# Internal KV metadata keys that must not leak to clients (AC-4).
+_KV_METADATA_KEYS = {
+    "kv_transfer_params", "remote_block_ids", "remote_engine_id",
+    "remote_host", "remote_port", "do_remote_decode", "do_remote_prefill",
+}
+
+
+def _make_headers(request_id: str) -> dict:
+    """Build headers for backend requests, skipping auth if key is empty."""
+    headers: dict[str, str] = {"X-Request-Id": request_id}
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _strip_kv_metadata(obj: dict) -> dict:
+    """Remove internal KV transfer metadata from a response dict."""
+    return {k: v for k, v in obj.items() if k not in _KV_METADATA_KEYS}
+
+
+def _strip_kv_metadata_sse(line: str) -> str:
+    """Strip KV metadata from an SSE data line if present."""
+    if not line.startswith("data: "):
+        return line
+    data_str = line[6:]
+    if data_str.strip() == "[DONE]":
+        return line
+    try:
+        data = json.loads(data_str)
+        cleaned = _strip_kv_metadata(data)
+        if len(cleaned) != len(data):
+            return "data: " + json.dumps(cleaned)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return line
+
 
 @dataclass
 class ActiveRequest:
@@ -205,10 +242,7 @@ async def send_prefill_request(
     if "stream_options" in data:
         del data["stream_options"]
 
-    headers = {
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
-        "X-Request-Id": request_id,
-    }
+    headers = _make_headers(request_id)
 
     response = await client_info["client"].post(
         endpoint, json=data, headers=headers
@@ -246,10 +280,7 @@ async def stream_decode_response(
     client_info: dict, endpoint: str, req_data: dict, request_id: str
 ):
     """Stream response from a decode instance."""
-    headers = {
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
-        "X-Request-Id": request_id,
-    }
+    headers = _make_headers(request_id)
 
     async with client_info["client"].stream(
         "POST", endpoint, json=req_data, headers=headers
@@ -294,6 +325,16 @@ async def _handle_completions(api: str, request: Request):
             "Decode request %s -> decoder %s", request_id, decode_client["id"]
         )
 
+        # Non-streaming: simple POST, strip metadata, return JSON
+        if not is_streaming:
+            decode_resp = await decode_client["client"].post(
+                api, json=req_data, headers=_make_headers(request_id),
+            )
+            decode_resp.raise_for_status()
+            result = decode_resp.json()
+            await decode_resp.aclose()
+            return JSONResponse(content=_strip_kv_metadata(result))
+
         # Track active request for migration monitoring
         active_req = ActiveRequest(
             request_id=request_id,
@@ -315,18 +356,16 @@ async def _handle_completions(api: str, request: Request):
             try:
                 async with decode_client["client"].stream(
                     "POST", api, json=req_data,
-                    headers={
-                        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
-                        "X-Request-Id": request_id,
-                    }
+                    headers=_make_headers(request_id),
                 ) as resp:
                     resp.raise_for_status()
                     async for chunk in resp.aiter_lines():
                         if not chunk:
                             continue
 
-                        # Forward chunk to client immediately
-                        yield (chunk + "\n").encode()
+                        # Strip internal KV metadata before forwarding
+                        clean_chunk = _strip_kv_metadata_sse(chunk)
+                        yield (clean_chunk + "\n").encode()
 
                         # Parse SSE to count tokens and track request ID
                         if chunk.startswith("data: "):
@@ -482,16 +521,14 @@ async def _attempt_migration(
         async def resume_stream():
             async with target_decoder["client"].stream(
                 "POST", api, json=resume_data,
-                headers={
-                    "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
-                    "X-Request-Id": active_req.request_id,
-                }
+                headers=_make_headers(active_req.request_id),
             ) as resp:
                 resp.raise_for_status()
                 async for chunk in resp.aiter_lines():
                     if not chunk:
                         continue
-                    yield (chunk + "\n").encode()
+                    clean_chunk = _strip_kv_metadata_sse(chunk)
+                    yield (clean_chunk + "\n").encode()
                     if chunk.startswith("data: "):
                         data_str = chunk[6:]
                         if data_str.strip() == "[DONE]":
