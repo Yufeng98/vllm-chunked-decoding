@@ -48,6 +48,28 @@ class RequestResult:
 
 
 @dataclass
+class MigrationEvent:
+    """Timing for a single migration event."""
+
+    request_id: str
+    export_ms: float
+    import_ms: float
+    total_ms: float
+    tokens_at_migration: int
+
+
+@dataclass
+class GpuMetrics:
+    """GPU utilization snapshot."""
+
+    gpu_id: int
+    gpu_util_pct: float
+    memory_used_mb: float
+    memory_total_mb: float
+    memory_util_pct: float
+
+
+@dataclass
 class EvalMetrics:
     """Aggregated evaluation metrics."""
 
@@ -64,6 +86,16 @@ class EvalMetrics:
     avg_tbt_ms: float
     throughput_rps: float
     total_time_s: float
+    # Migration metrics
+    migration_events: list[MigrationEvent] = field(default_factory=list)
+    avg_migration_ms: float = 0.0
+    p99_migration_ms: float = 0.0
+    # GPU metrics
+    gpu_snapshots: list[GpuMetrics] = field(default_factory=list)
+    avg_gpu_util_pct: float = 0.0
+    avg_memory_util_pct: float = 0.0
+    # SLA-goodput
+    sla_goodput_qps: float = 0.0
 
 
 # Sample prompts with varying lengths
@@ -88,6 +120,79 @@ LONG_PROMPTS = [
     "availability, soil degradation, crop yield changes, and "
     "adaptation strategies for different regions of the world. " * 20,
 ]
+
+
+def collect_gpu_metrics() -> list[GpuMetrics]:
+    """Collect GPU utilization via nvidia-smi."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        metrics = []
+        for line in result.stdout.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 4:
+                gpu_id = int(parts[0])
+                gpu_util = float(parts[1])
+                mem_used = float(parts[2])
+                mem_total = float(parts[3])
+                metrics.append(GpuMetrics(
+                    gpu_id=gpu_id,
+                    gpu_util_pct=gpu_util,
+                    memory_used_mb=mem_used,
+                    memory_total_mb=mem_total,
+                    memory_util_pct=(mem_used / mem_total * 100)
+                    if mem_total > 0 else 0,
+                ))
+        return metrics
+    except Exception:
+        return []
+
+
+def calculate_sla_goodput(
+    results: list[RequestResult],
+    total_time_s: float,
+    p99_itl_constraint_ms: float = 100.0,
+    p99_tbt_constraint_ms: float = 200.0,
+) -> float:
+    """Calculate SLA-goodput: fraction of requests meeting SLA constraints.
+
+    SLA-goodput = (requests meeting P99 ITL and TBT constraints) / total_time
+    This gives the effective QPS under SLA constraints.
+    """
+    if not results or total_time_s <= 0:
+        return 0.0
+
+    successful = [r for r in results if r.success]
+    if not successful:
+        return 0.0
+
+    meeting_sla = 0
+    for r in successful:
+        if not r.inter_token_latency_ms:
+            meeting_sla += 1
+            continue
+        # Check P99 ITL constraint
+        sorted_itl = sorted(r.inter_token_latency_ms)
+        p99_idx = int(len(sorted_itl) * 0.99)
+        p99_itl = sorted_itl[min(p99_idx, len(sorted_itl) - 1)]
+        # Check TBT constraint
+        tbt = r.total_time_ms / max(r.output_length, 1)
+        if p99_itl <= p99_itl_constraint_ms and tbt <= p99_tbt_constraint_ms:
+            meeting_sla += 1
+
+    return meeting_sla / total_time_s
 
 
 def send_completion_request(
@@ -172,6 +277,9 @@ def run_benchmark(
     results: list[RequestResult] = []
     start_time = time.time()
 
+    # Collect GPU metrics before benchmark
+    gpu_before = collect_gpu_metrics()
+
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = {
             executor.submit(
@@ -191,6 +299,11 @@ def run_benchmark(
             )
 
     total_time = time.time() - start_time
+
+    # Collect GPU metrics after benchmark
+    gpu_after = collect_gpu_metrics()
+    gpu_snapshots = gpu_before + gpu_after
+
     successful = [r for r in results if r.success]
 
     if not successful:
@@ -222,6 +335,19 @@ def run_benchmark(
         c = f + 1 if f + 1 < len(sorted_data) else f
         return sorted_data[f] + (k - f) * (sorted_data[c] - sorted_data[f])
 
+    # Compute GPU utilization averages
+    avg_gpu_util = (
+        statistics.mean([g.gpu_util_pct for g in gpu_snapshots])
+        if gpu_snapshots else 0.0
+    )
+    avg_mem_util = (
+        statistics.mean([g.memory_util_pct for g in gpu_snapshots])
+        if gpu_snapshots else 0.0
+    )
+
+    # Compute SLA-goodput
+    sla_goodput = calculate_sla_goodput(results, total_time)
+
     return EvalMetrics(
         config_name=config_name,
         total_requests=len(results),
@@ -238,6 +364,10 @@ def run_benchmark(
         ),
         throughput_rps=len(successful) / total_time if total_time > 0 else 0,
         total_time_s=total_time,
+        gpu_snapshots=gpu_snapshots,
+        avg_gpu_util_pct=avg_gpu_util,
+        avg_memory_util_pct=avg_mem_util,
+        sla_goodput_qps=sla_goodput,
     )
 
 
@@ -253,7 +383,19 @@ def print_metrics(metrics: EvalMetrics):
           f"p99={metrics.p99_itl_ms:.1f}ms")
     print(f"  TBT:   avg={metrics.avg_tbt_ms:.1f}ms")
     print(f"  Throughput: {metrics.throughput_rps:.2f} req/s")
+    print(f"  SLA-goodput: {metrics.sla_goodput_qps:.2f} req/s (P99 ITL<100ms, TBT<200ms)")
     print(f"  Total time: {metrics.total_time_s:.1f}s")
+    if metrics.gpu_snapshots:
+        print(f"  GPU util: avg={metrics.avg_gpu_util_pct:.1f}%  "
+              f"Memory: avg={metrics.avg_memory_util_pct:.1f}%")
+        for g in metrics.gpu_snapshots[:4]:
+            print(f"    GPU {g.gpu_id}: {g.gpu_util_pct:.0f}% util, "
+                  f"{g.memory_used_mb:.0f}/{g.memory_total_mb:.0f} MB "
+                  f"({g.memory_util_pct:.1f}%)")
+    if metrics.migration_events:
+        print(f"  Migrations: {len(metrics.migration_events)} events, "
+              f"avg={metrics.avg_migration_ms:.1f}ms, "
+              f"p99={metrics.p99_migration_ms:.1f}ms")
 
 
 def main():
@@ -350,6 +492,12 @@ def main():
                 "p99_itl_ms": m.p99_itl_ms,
                 "throughput_rps": m.throughput_rps,
                 "total_time_s": m.total_time_s,
+                "sla_goodput_qps": m.sla_goodput_qps,
+                "avg_gpu_util_pct": m.avg_gpu_util_pct,
+                "avg_memory_util_pct": m.avg_memory_util_pct,
+                "migration_count": len(m.migration_events),
+                "avg_migration_ms": m.avg_migration_ms,
+                "p99_migration_ms": m.p99_migration_ms,
             }
             for m in all_metrics
         ],

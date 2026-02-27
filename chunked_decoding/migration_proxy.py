@@ -260,10 +260,19 @@ async def stream_decode_response(
 
 
 async def _handle_completions(api: str, request: Request):
-    """Handle a completion request with optional migration support."""
+    """Handle a completion request with automatic migration support.
+
+    The proxy streams tokens from the current decode instance and monitors
+    token count. When the migration policy triggers, it:
+      1. Calls /v1/migrate on the current decoder to export KV
+      2. Builds a resume request for the target decoder
+      3. Transparently switches the stream to the target decoder
+      4. On failure, continues streaming from the current decoder
+    """
     try:
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        is_streaming = req_data.get("stream", False)
 
         # Step 1: Send to prefill
         prefill_client = get_next_client(request.app.state, "prefill")
@@ -295,17 +304,97 @@ async def _handle_completions(api: str, request: Request):
         )
         request.app.state.active_requests[request_id] = active_req
 
-        # Step 3: Stream response from decode
+        # Step 3: Stream response with migration-aware token monitoring
         async def generate_stream():
-            try:
-                async for chunk in stream_decode_response(
-                    decode_client, api, req_data, request_id
-                ):
-                    yield chunk
-            finally:
-                request.app.state.active_requests.pop(request_id, None)
+            nonlocal decode_client
+            app_state = request.app.state
+            policy = app_state.migration_policy
+            collected_text = []
+            vllm_request_id = None
 
-        return StreamingResponse(generate_stream(), media_type="application/json")
+            try:
+                async with decode_client["client"].stream(
+                    "POST", api, json=req_data,
+                    headers={
+                        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
+                        "X-Request-Id": request_id,
+                    }
+                ) as resp:
+                    resp.raise_for_status()
+                    async for chunk in resp.aiter_lines():
+                        if not chunk:
+                            continue
+
+                        # Forward chunk to client immediately
+                        yield (chunk + "\n").encode()
+
+                        # Parse SSE to count tokens and track request ID
+                        if chunk.startswith("data: "):
+                            data_str = chunk[6:]
+                            if data_str.strip() == "[DONE]":
+                                break
+                            try:
+                                data = json.loads(data_str)
+                                if vllm_request_id is None:
+                                    vllm_request_id = data.get("id")
+                                tok = (data.get("choices", [{}])[0]
+                                       .get("text", ""))
+                                if tok:
+                                    collected_text.append(tok)
+                                    active_req.tokens_generated += 1
+
+                                # Check migration policy
+                                if (is_streaming
+                                        and len(app_state.decode_clients) > 1
+                                        and vllm_request_id is not None):
+                                    prompt_len = len(
+                                        active_req.prompt.split()
+                                    )
+                                    total_ctx = (
+                                        prompt_len
+                                        + active_req.tokens_generated
+                                    )
+                                    decision = policy.evaluate(
+                                        active_req, total_ctx
+                                    )
+                                    if decision.should_migrate:
+                                        logger.info(
+                                            "Migration triggered for %s "
+                                            "at token %d: %s",
+                                            request_id,
+                                            active_req.tokens_generated,
+                                            decision.reason,
+                                        )
+                                        # Attempt migration
+                                        migrated = await _attempt_migration(
+                                            app_state,
+                                            active_req,
+                                            decode_client,
+                                            vllm_request_id,
+                                            collected_text,
+                                            req_data,
+                                            api,
+                                        )
+                                        if migrated is not None:
+                                            # Stream remaining from new decoder
+                                            async for c2 in migrated:
+                                                yield c2
+                                            return
+                                        # Migration failed — continue on
+                                        # current decoder (fallback)
+                                        logger.warning(
+                                            "Migration failed for %s, "
+                                            "continuing on decoder %d",
+                                            request_id,
+                                            active_req.current_decoder_idx,
+                                        )
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+
+            finally:
+                app_state.active_requests.pop(request_id, None)
+
+        return StreamingResponse(generate_stream(), media_type="text/event-stream")
 
     except Exception as e:
         import traceback
@@ -313,6 +402,106 @@ async def _handle_completions(api: str, request: Request):
         logger.error("Error in migration proxy: %s", e)
         traceback.print_exc()
         raise
+
+
+async def _attempt_migration(
+    app_state,
+    active_req: ActiveRequest,
+    current_decoder: dict,
+    vllm_request_id: str,
+    collected_text: list[str],
+    original_req_data: dict,
+    api: str,
+):
+    """Attempt to migrate a request to a different decoder.
+
+    Returns an async generator of SSE chunks from the new decoder,
+    or None if migration fails (caller should continue on current decoder).
+    """
+    try:
+        # Pick target decoder (next in round-robin, different from current)
+        target_idx = (active_req.current_decoder_idx + 1) % len(
+            app_state.decode_clients
+        )
+        if target_idx == active_req.current_decoder_idx:
+            return None
+
+        target_decoder = app_state.decode_clients[target_idx]
+
+        # Call /v1/migrate on current decoder
+        rid_engine = f"{vllm_request_id}-0"
+        migration_result = await trigger_migration_export(
+            current_decoder, rid_engine
+        )
+        if migration_result is None:
+            return None
+
+        # Build resume request for target decoder
+        part1 = "".join(collected_text)
+        extended_prompt = active_req.prompt + part1
+
+        resume_kv_params = {
+            k: v for k, v in migration_result.items()
+            if k in (
+                "do_remote_prefill", "do_remote_decode",
+                "remote_block_ids", "remote_engine_id",
+                "remote_request_id", "remote_host", "remote_port",
+                "tp_size",
+            )
+        }
+
+        remaining = original_req_data.get("max_tokens", 100) - len(collected_text)
+        if remaining <= 0:
+            return None
+
+        resume_data = {
+            "model": original_req_data.get("model", ""),
+            "prompt": extended_prompt,
+            "max_tokens": remaining,
+            "temperature": original_req_data.get("temperature", 0.0),
+            "seed": original_req_data.get("seed"),
+            "stream": True,
+            "kv_transfer_params": resume_kv_params
+            if resume_kv_params.get("remote_block_ids")
+            else {},
+        }
+
+        # Update tracking
+        active_req.current_decoder_idx = target_idx
+        active_req.migration_count += 1
+        active_req.last_migration_token = active_req.tokens_generated
+
+        logger.info(
+            "Migration successful for %s: decoder %d -> %d",
+            active_req.request_id,
+            current_decoder["id"],
+            target_idx,
+        )
+
+        # Return async generator that streams from new decoder
+        async def resume_stream():
+            async with target_decoder["client"].stream(
+                "POST", api, json=resume_data,
+                headers={
+                    "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
+                    "X-Request-Id": active_req.request_id,
+                }
+            ) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_lines():
+                    if not chunk:
+                        continue
+                    yield (chunk + "\n").encode()
+                    if chunk.startswith("data: "):
+                        data_str = chunk[6:]
+                        if data_str.strip() == "[DONE]":
+                            break
+
+        return resume_stream()
+
+    except Exception as e:
+        logger.error("Migration attempt failed: %s", e)
+        return None
 
 
 @app.post("/v1/completions")
