@@ -180,22 +180,38 @@ def disagg_with_migration(
         len(gen_tokens), num_computed,
     )
 
-    part1 = "".join(collected[:tokens_at_migrate])
+    # Wait for Decode1 stream to finish flushing after migration stopped it.
+    # This ensures `collected` has ALL tokens Decode1 produced.
+    stream_done.wait(timeout=30)
+    timing["decode1_s"] = time.monotonic() - t1
+
+    # Use ALL collected streamed tokens as part1 (not just tokens_at_migrate).
+    # After /v1/migrate stops the request, the stream flushes any buffered
+    # tokens before closing. `collected` is the authoritative text output.
+    part1 = "".join(collected)
+    decode1_token_count = len(collected)
+
+    logger.info(
+        "Decode1 stream finished: %d streamed tokens, %d migration gen_tokens",
+        decode1_token_count, len(gen_tokens),
+    )
 
     # Step 4: Resume on Decode2
-    # Build extended prompt = original prompt + tokens Decode1 generated
-    extended_prompt = PROMPT + part1
-    remaining = MAX_TOKENS - len(gen_tokens)
+    # remaining tokens = total budget - tokens Decode1 already generated
+    remaining = MAX_TOKENS - decode1_token_count
     if remaining <= 0:
-        stream_done.wait(timeout=10)
         return {
             "text": part1,
             "migration_result": migration_result,
             "part1": part1,
             "part2": "",
             "timing": timing,
+            "decode1_token_count": decode1_token_count,
             "note": "already generated enough tokens on Decode1",
         }
+
+    # Build extended prompt = original prompt + ALL Decode1 output
+    extended_prompt = PROMPT + part1
 
     # Build kv params for Decode2 resume
     resume_kv_params = {k: v for k, v in migration_result.items()
@@ -217,15 +233,13 @@ def disagg_with_migration(
 
     logger.info("Decode2 generated: %r", part2[:80])
 
-    # Wait for Decode1 stream to finish
-    stream_done.wait(timeout=10)
-
     return {
         "text": part1 + part2,
         "migration_result": migration_result,
         "part1": part1,
         "part2": part2,
         "timing": timing,
+        "decode1_token_count": decode1_token_count,
     }
 
 
@@ -303,29 +317,39 @@ def run_tests(
 
     if mig.get("note"):
         print(f"    Note: {mig['note']}")
+    if mig.get("decode1_token_count") is not None:
+        print(f"    Decode1 streamed token count: {mig['decode1_token_count']}")
 
-    # Compare migration output against baseline
-    # With greedy decode (temp=0), the output should be identical
-    # Note: there may be a 1-token offset since prefill generates 1 token
-    # and Decode1 continues from there. We compare the first MAX_TOKENS chars.
+    # Strict comparison: migration output must be EXACTLY equal to baseline.
+    # With greedy decode (temperature=0, seed=42), the token sequence is
+    # deterministic. Migration must not alter the output in any way.
     mig_text = mig["text"]
     baseline_text = results["baseline"]
 
     exact_match = mig_text == baseline_text
-    # Also check prefix match (migration may stop earlier)
-    prefix_match = baseline_text.startswith(mig_text) or mig_text.startswith(baseline_text)
+    mig_len = len(mig_text)
+    baseline_len = len(baseline_text)
 
     print(f"\n    Comparison vs baseline:")
     print(f"      Exact match: {'YES' if exact_match else 'NO'}")
-    print(f"      Prefix match: {'YES' if prefix_match else 'NO'}")
+    print(f"      Migration output length: {mig_len} chars")
+    print(f"      Baseline output length:  {baseline_len} chars")
 
     if exact_match:
         print("    Status: PASS (exact bitwise equivalence)")
-    elif prefix_match:
-        print("    Status: PASS (prefix equivalence - OK if different token counts)")
     else:
-        print("    Status: FAIL (output mismatch)")
+        print("    Status: FAIL (output mismatch — migration must produce identical output)")
         all_pass = False
+        # Show detailed diff for debugging
+        min_len = min(mig_len, baseline_len)
+        first_diff = min_len  # default: difference is in length
+        for i in range(min_len):
+            if mig_text[i] != baseline_text[i]:
+                first_diff = i
+                break
+        print(f"      First difference at char {first_diff}")
+        print(f"      Baseline[{first_diff}:{first_diff+40}]: {baseline_text[first_diff:first_diff+40]!r}")
+        print(f"      Migration[{first_diff}:{first_diff+40}]: {mig_text[first_diff:first_diff+40]!r}")
 
     # --- Summary ---
     print("\n" + "=" * 70)
@@ -334,8 +358,8 @@ def run_tests(
     for name, text in results.items():
         print(f"  {name:12s}: {text!r}")
     print()
-    print(f"  baseline == disagg:   {'MATCH' if results.get('baseline') == results.get('disagg') else 'MISMATCH'}")
-    print(f"  baseline == migration: {'MATCH' if results.get('baseline') == results.get('migration') else 'PARTIAL/MISMATCH'}")
+    print(f"  baseline == disagg:    {'MATCH' if results.get('baseline') == results.get('disagg') else 'MISMATCH'}")
+    print(f"  baseline == migration: {'MATCH' if results.get('baseline') == results.get('migration') else 'MISMATCH'}")
     print()
     print(f"Overall: {'ALL PASS' if all_pass else 'SOME FAILURES'}")
     print("=" * 70)
