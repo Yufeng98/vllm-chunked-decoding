@@ -44,7 +44,7 @@ from chunked_decoding.migration_state import (
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
-# Internal KV metadata keys that must not leak to clients (AC-4).
+# Internal KV metadata keys that must not leak to clients.
 _KV_METADATA_KEYS = {
     "kv_transfer_params", "remote_block_ids", "remote_engine_id",
     "remote_host", "remote_port", "do_remote_decode", "do_remote_prefill",

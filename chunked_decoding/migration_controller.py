@@ -69,7 +69,7 @@ def generate_on_instance(
         max_tokens=max_tokens,
         temperature=temperature,
         seed=seed,
-        extra_body=extra_body if extra_body else openai.NOT_GIVEN,
+        extra_body=extra_body or None,
     )
 
     result = {
@@ -119,10 +119,10 @@ def prefill_request(
             "remote_port": None,
         },
     }
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
-    }
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
 
     response = requests.post(url, json=data, headers=headers, timeout=120)
     response.raise_for_status()
@@ -157,10 +157,10 @@ def decode_with_kv(
         "stream": False,
         "kv_transfer_params": kv_transfer_params,
     }
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}",
-    }
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
 
     response = requests.post(url, json=data, headers=headers, timeout=120)
     response.raise_for_status()
@@ -324,7 +324,7 @@ def run_disagg_with_migration(
         model,
         extended_prompt,
         remaining_tokens,
-        kv_params=migration_kv_params,
+        kv_transfer_params=migration_kv_params,
         temperature=temperature,
         seed=seed,
     )
